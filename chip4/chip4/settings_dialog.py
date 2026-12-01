@@ -1,0 +1,269 @@
+"""Settings dialog: provider (Claude or a free provider), keys (keyring), look, sounds, autostart."""
+from __future__ import annotations
+
+import sys
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (
+    QCheckBox, QColorDialog, QComboBox, QDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+    QMessageBox, QPushButton, QSlider, QSpinBox, QVBoxLayout,
+)
+
+from . import autostart, hotkey, secrets
+from .settings import MODELS, Settings
+
+_HINT = "Shortcut: change it above." if sys.platform == "win32" else "Shortcut: Super + C (registered by install.sh)."
+
+# name -> (base url, default model, hint). Models change often: edit the model field if one stops working.
+PRESETS = {
+    "Ollama - runs on your PC, free, offline": (
+        "http://localhost:11434/v1", "qwen2.5-coder:7b",
+        "Install Ollama (ollama.com), then run: ollama pull qwen2.5-coder:7b. No key needed. "
+        "Use a model that supports tools (qwen2.5, llama3.1+) for file operations."),
+    "Google Gemini - free tier": (
+        "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash",
+        "Get a free key at aistudio.google.com (no card needed) and paste it below. Free tier has daily limits."),
+    "Groq - free tier": (
+        "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile",
+        "Get a free key at console.groq.com and paste it below. Free tier has rate limits."),
+    "OpenRouter - free models": (
+        "https://openrouter.ai/api/v1", "meta-llama/llama-3.3-70b-instruct:free",
+        "Get a key at openrouter.ai and use a model whose name ends in :free."),
+    "Puter (via local puter-proxy, experimental)": (
+        "http://localhost:8000/v1", "gpt-4o-mini",
+        "Unofficial: run the community 'puter-proxy' with your Puter token, then use any key (e.g. dummy). "
+        "Tool support (file operations) may not work."),
+    "Custom OpenAI-compatible server": ("", "", "Any server with a /chat/completions endpoint."),
+}
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, settings: Settings, parent=None, message: str = ""):
+        super().__init__(parent, Qt.Dialog | Qt.WindowStaysOnTopHint)
+        self.settings = settings
+        self.quit_requested = False
+        self.setWindowTitle("Chip4 - settings")
+        self.setModal(True)
+        self.setMinimumWidth(520)
+        v = QVBoxLayout(self)
+        if message:
+            m = QLabel(message)
+            m.setObjectName("dlgDanger")
+            m.setWordWrap(True)
+            v.addWidget(m)
+
+        form = QFormLayout()
+        form.setLabelAlignment(Qt.AlignRight)
+
+        # ---- which AI to use
+        self.provider = QComboBox()
+        self.provider.addItems(["Claude (Anthropic API, paid)", "Free / other provider (OpenAI-compatible)"])
+        self.provider.setCurrentIndex(1 if settings.get("provider") == "openai" else 0)
+        form.addRow("AI provider", self.provider)
+
+        # ---- Claude
+        self.key_edit = QLineEdit()
+        self.key_edit.setEchoMode(QLineEdit.Password)
+        stored = secrets.has_stored_key()
+        self.key_edit.setPlaceholderText("saved in system keyring - leave empty to keep" if stored else "sk-ant-...")
+        key_row = QHBoxLayout()
+        key_row.addWidget(self.key_edit, 1)
+        self.clear_key_btn = QPushButton("Remove")
+        self.clear_key_btn.setEnabled(stored)
+        self.clear_key_btn.clicked.connect(self._remove_key)
+        key_row.addWidget(self.clear_key_btn)
+        form.addRow("Claude API key", key_row)
+
+        self.model = QComboBox()
+        self.model.setEditable(True)
+        self.model.addItems(MODELS)
+        self.model.setCurrentText(settings.get("model"))
+        form.addRow("Claude model", self.model)
+
+        # ---- free / other provider
+        self.preset = QComboBox()
+        self.preset.addItem("Choose a preset...")
+        self.preset.addItems(list(PRESETS))
+        self.preset.activated.connect(self._apply_preset)
+        form.addRow("Free provider", self.preset)
+
+        self.base_url = QLineEdit(settings.get("oa_base_url"))
+        self.base_url.setPlaceholderText("http://localhost:11434/v1")
+        form.addRow("Base URL", self.base_url)
+        self.oa_model = QLineEdit(settings.get("oa_model"))
+        self.oa_model.setPlaceholderText("model name")
+        form.addRow("Model", self.oa_model)
+        self.oa_key = QLineEdit()
+        self.oa_key.setEchoMode(QLineEdit.Password)
+        oa_stored = secrets.has_stored_key(secrets.OA_ACCOUNT)
+        self.oa_key.setPlaceholderText("saved in keyring - leave empty to keep" if oa_stored
+                                       else "API key (empty for Ollama)")
+        form.addRow("Provider key", self.oa_key)
+        self.hint = QLabel("")
+        self.hint.setObjectName("dlgReason")
+        self.hint.setWordWrap(True)
+        form.addRow("", self.hint)
+
+        # ---- general
+        self.max_tokens = QSpinBox()
+        self.max_tokens.setRange(256, 64000)
+        self.max_tokens.setSingleStep(256)
+        self.max_tokens.setValue(settings.get_int("max_tokens"))
+        form.addRow("Max reply tokens", self.max_tokens)
+
+        self.cps = QSpinBox()
+        self.cps.setRange(20, 1000)
+        self.cps.setSuffix(" chars/s")
+        self.cps.setValue(settings.get_int("typing_cps"))
+        form.addRow("Typing speed", self.cps)
+
+        self._color = QColor(settings.get("face_color"))
+        if not self._color.isValid():
+            self._color = QColor("#ffffff")
+        self.color_btn = QPushButton()
+        self.color_btn.setCursor(Qt.PointingHandCursor)
+        self.color_btn.clicked.connect(self._pick_color)
+        reset_color = QPushButton("White")
+        reset_color.clicked.connect(lambda: self._set_color(QColor("#ffffff")))
+        color_row = QHBoxLayout()
+        color_row.addWidget(self.color_btn, 1)
+        color_row.addWidget(reset_color)
+        form.addRow("Face color", color_row)
+        self._set_color(self._color)
+
+        self._hk_boxes: dict[str, QCheckBox] | None = None
+        if sys.platform == "win32":  # global shortcut is handled by Chip4 itself on Windows
+            try:
+                cur_mods, cur_key = hotkey.split(settings.get("hotkey"))
+            except ValueError:
+                cur_mods, cur_key = hotkey.split(hotkey.DEFAULT)
+            self._hk_boxes = {m: QCheckBox(m) for m in hotkey.MOD_ORDER}
+            for m, box in self._hk_boxes.items():
+                box.setChecked(m in cur_mods)
+            self.hk_key = QComboBox()
+            self.hk_key.addItems(hotkey.KEY_NAMES)
+            self.hk_key.setCurrentText(cur_key)
+            hk_row = QHBoxLayout()
+            for box in self._hk_boxes.values():
+                hk_row.addWidget(box)
+            hk_row.addWidget(QLabel("+"))
+            hk_row.addWidget(self.hk_key)
+            hk_reset = QPushButton("Default")
+            hk_reset.clicked.connect(self._reset_hotkey)
+            hk_row.addWidget(hk_reset)
+            form.addRow("Shortcut", hk_row)
+
+        self.sounds = QCheckBox("Play retro beeps")
+        self.sounds.setChecked(settings.get_bool("sounds"))
+        form.addRow("Sounds", self.sounds)
+
+        self.volume = QSlider(Qt.Horizontal)
+        self.volume.setRange(0, 100)
+        self.volume.setValue(int(settings.get_float("volume") * 100))
+        form.addRow("Volume", self.volume)
+
+        self.confirm_reads = QCheckBox("Ask permission before reading files and listing folders too")
+        self.confirm_reads.setChecked(settings.get_bool("confirm_reads"))
+        form.addRow("Safety", self.confirm_reads)
+
+        self.autostart = QCheckBox("Start Chip4 automatically when I log in")
+        self.autostart.setChecked(autostart.is_enabled())
+        form.addRow("Autostart", self.autostart)
+        v.addLayout(form)
+
+        hint = QLabel(_HINT + " Changes to files, folders and commands "
+                      "always need your approval.")
+        hint.setWordWrap(True)
+        hint.setObjectName("dlgReason")
+        v.addWidget(hint)
+
+        row = QHBoxLayout()
+        quit_btn = QPushButton("Quit Chip4")
+        quit_btn.clicked.connect(self._quit)
+        row.addWidget(quit_btn)
+        row.addStretch(1)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        save = QPushButton("Save")
+        save.setObjectName("approve")
+        save.setDefault(True)
+        save.clicked.connect(self._save)
+        row.addWidget(cancel)
+        row.addWidget(save)
+        v.addLayout(row)
+
+    # ------------------------------------------------------------------
+    def _apply_preset(self, index: int) -> None:
+        if index <= 0:
+            return
+        url, model, hint = PRESETS[self.preset.currentText()]
+        if url:
+            self.base_url.setText(url)
+        if model:
+            self.oa_model.setText(model)
+        self.hint.setText(hint)
+        self.provider.setCurrentIndex(1)
+
+    def _reset_hotkey(self) -> None:
+        mods, key = hotkey.split(hotkey.DEFAULT)
+        for m, box in (self._hk_boxes or {}).items():
+            box.setChecked(m in mods)
+        self.hk_key.setCurrentText(key)
+
+    def _set_color(self, color: QColor) -> None:
+        self._color = color
+        text = "#000" if color.lightness() > 140 else "#fff"
+        self.color_btn.setText(color.name())
+        self.color_btn.setStyleSheet(
+            f"background: {color.name()}; color: {text}; border: 1px solid #24424a; border-radius: 9px;")
+
+    def _pick_color(self) -> None:
+        c = QColorDialog.getColor(self._color, self, "Face color")
+        if c.isValid():
+            self._set_color(c)
+
+    def _remove_key(self) -> None:
+        secrets.delete_api_key()
+        self.clear_key_btn.setEnabled(False)
+        self.key_edit.setPlaceholderText("sk-ant-...")
+
+    def _quit(self) -> None:
+        self.quit_requested = True
+        self.accept()
+
+    def _save(self) -> None:
+        new_hotkey = None
+        if self._hk_boxes is not None:
+            mods = [m for m, box in self._hk_boxes.items() if box.isChecked()]
+            if not mods:
+                QMessageBox.warning(self, "Chip4", "Pick at least one modifier (Ctrl, Alt, Shift or Win) "
+                                                   "for the shortcut.")
+                return
+            new_hotkey = hotkey.format_shortcut(mods, self.hk_key.currentText())
+        try:
+            if self.key_edit.text().strip():
+                secrets.set_api_key(self.key_edit.text())
+            if self.oa_key.text().strip():
+                secrets.set_api_key(self.oa_key.text(), secrets.OA_ACCOUNT)
+        except secrets.SecretError as exc:
+            QMessageBox.warning(self, "Chip4", str(exc))
+            return
+        s = self.settings
+        s.set("provider", "openai" if self.provider.currentIndex() == 1 else "claude")
+        s.set("oa_base_url", self.base_url.text().strip())
+        s.set("oa_model", self.oa_model.text().strip())
+        s.set("model", self.model.currentText().strip() or "claude-sonnet-5-5")
+        s.set("max_tokens", self.max_tokens.value())
+        s.set("typing_cps", self.cps.value())
+        s.set("sounds", self.sounds.isChecked())
+        s.set("volume", self.volume.value() / 100.0)
+        s.set("confirm_reads", self.confirm_reads.isChecked())
+        s.set("face_color", self._color.name())
+        if new_hotkey:
+            s.set("hotkey", new_hotkey)
+        try:
+            autostart.set_enabled(self.autostart.isChecked())
+        except OSError as exc:
+            QMessageBox.warning(self, "Chip4", f"Could not change autostart: {exc}")
+        self.accept()

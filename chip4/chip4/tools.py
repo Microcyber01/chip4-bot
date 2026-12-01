@@ -1,0 +1,544 @@
+"""Tools Claude can call, plus the planning layer that powers the permission system.
+
+Every tool call is first turned into a `Plan` by `prepare()`. A plan describes exactly
+what would happen (title, details, diff) and carries a `run` callable that performs it.
+Nothing touches the disk until the UI has shown the plan and the user approved it.
+Plans are Qt-free so they can be tested headlessly.
+"""
+from __future__ import annotations
+
+import difflib
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+MAX_READ_BYTES = 200_000
+MAX_LIST_ENTRIES = 300
+MAX_DIFF_LINES = 400
+MAX_PREVIEW_LINES = 200
+CMD_TIMEOUT = 60
+MAX_OUTPUT_CHARS = 20_000
+
+
+IS_WIN = sys.platform == "win32"
+SHELL_NAME = "PowerShell" if IS_WIN else "bash -c"
+TRASH_NAME = "Recycle Bin" if IS_WIN else "Trash"
+_SUBPROC_KW = {"creationflags": subprocess.CREATE_NO_WINDOW} if IS_WIN else {}
+
+
+def _shell_argv(cmd: str) -> list[str]:
+    if IS_WIN:
+        return ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", cmd]
+    return ["bash", "-c", cmd]
+
+
+def _is_system_path(p: Path) -> bool:
+    """Windows system folders that must never be deleted."""
+    if not IS_WIN:
+        return False
+    roots = [os.environ.get(v) for v in ("WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData")]
+    low = str(p).lower()
+    return any(r and (low == r.lower() or low.startswith(r.lower() + os.sep)) for r in roots)
+
+
+class ToolError(Exception):
+    """A problem to report back to Claude (shown as an error tool result)."""
+
+
+@dataclass
+class Plan:
+    kind: str                      # read | create | edit | mkdir | move | delete | command
+    title: str                     # one-line description of the operation
+    run: Callable[[], str]         # performs the operation, returns text for Claude
+    reason: str = ""               # Claude's explanation (optional)
+    detail: str = ""               # extra text shown in the permission dialog
+    diff: str = ""                 # unified diff (edits / overwrites)
+    needs_permission: bool = True
+    dangerous: bool = False
+    approve_label: str = "Approve"
+    confirm_text: str = ""         # if set, the user must tick a box with this text
+
+    def execute(self) -> str:
+        return self.run()
+
+
+# --------------------------------------------------------------------------- paths
+SENSITIVE_DIRS = [
+    ".ssh", ".gnupg", ".aws", ".kube", ".password-store",
+    ".config/gcloud", ".local/share/keyrings",
+    "AppData/Roaming/Microsoft/Credentials", "AppData/Roaming/Microsoft/Protect",
+]
+SENSITIVE_NAMES = {"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".netrc", "credentials"}
+SENSITIVE_ABS = ["/etc/shadow", "/etc/gshadow", "/etc/sudoers"]
+
+
+def resolve_path(raw) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ToolError("A path is required.")
+    p = Path(raw.strip()).expanduser()
+    if not p.is_absolute():
+        p = Path.home() / p
+    return Path(os.path.normpath(str(p)))
+
+
+def pretty(p: Path) -> str:
+    home = Path.home()
+    try:
+        if p == home:
+            return "~"
+        return "~/" + str(p.relative_to(home))
+    except ValueError:
+        return str(p)
+
+
+def is_sensitive(p: Path) -> bool:
+    home = Path.home()
+    candidates = {p, Path(os.path.realpath(str(p)))}
+    for c in candidates:
+        s = str(c)
+        if s in SENSITIVE_ABS or c.name in SENSITIVE_NAMES:
+            return True
+        if c.name == ".env" or c.name.startswith(".env."):
+            return True
+        for d in SENSITIVE_DIRS:
+            base = home / d
+            if c == base or base in c.parents:
+                return True
+    return False
+
+
+def _size(n: int) -> str:
+    f = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if f < 1024 or unit == "GB":
+            return f"{int(f)} {unit}" if unit == "B" else f"{f:.1f} {unit}"
+        f /= 1024
+    return f"{n} B"
+
+
+def _read_text_file(p: Path, limit: int = MAX_READ_BYTES) -> tuple[str, bool]:
+    """Read a text file. Returns (text, truncated). Raises ToolError for binary/unreadable."""
+    try:
+        with open(p, "rb") as fh:
+            data = fh.read(limit + 1)
+    except FileNotFoundError:
+        raise ToolError(f"File not found: {pretty(p)}")
+    except IsADirectoryError:
+        raise ToolError(f"{pretty(p)} is a folder, not a file.")
+    except PermissionError:
+        raise ToolError(f"Permission denied reading {pretty(p)}.")
+    except OSError as exc:
+        raise ToolError(f"Could not read {pretty(p)}: {exc}")
+    if b"\0" in data[:8192]:
+        raise ToolError(f"{pretty(p)} looks like a binary file; refusing to treat it as text.")
+    truncated = len(data) > limit
+    return data[:limit].decode("utf-8", errors="replace"), truncated
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _unified_diff(old: str, new: str, name: str) -> str:
+    lines = list(difflib.unified_diff(
+        old.splitlines(), new.splitlines(),
+        fromfile=f"{name} (current)", tofile=f"{name} (proposed)", lineterm="", n=3,
+    ))
+    if len(lines) > MAX_DIFF_LINES:
+        extra = len(lines) - MAX_DIFF_LINES
+        lines = lines[:MAX_DIFF_LINES] + [f"... ({extra} more diff lines not shown)"]
+    return "\n".join(lines)
+
+
+def _preview(text: str) -> str:
+    lines = text.splitlines()
+    if len(lines) > MAX_PREVIEW_LINES:
+        extra = len(lines) - MAX_PREVIEW_LINES
+        lines = lines[:MAX_PREVIEW_LINES] + [f"... ({extra} more lines not shown)"]
+    return "\n".join(lines)
+
+
+def _atomic_write(p: Path, text: str, like: Path | None = None) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".chip4-", dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+        if like is not None and like.exists():
+            shutil.copymode(like, tmp)
+        else:
+            os.chmod(tmp, 0o644)
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _reason(a: dict) -> str:
+    r = a.get("reason")
+    return r.strip() if isinstance(r, str) else ""
+
+
+def _str_arg(a: dict, key: str, allow_empty: bool = False) -> str:
+    v = a.get(key)
+    if not isinstance(v, str):
+        raise ToolError(f"Missing or invalid argument '{key}' (expected text).")
+    if not allow_empty and v == "":
+        raise ToolError(f"Argument '{key}' must not be empty.")
+    return v
+
+
+# --------------------------------------------------------------------------- tools
+def _prep_list(a: dict, confirm_reads: bool) -> Plan:
+    p = resolve_path(a.get("path") or "~")
+    show_hidden = bool(a.get("show_hidden", False))
+
+    def run() -> str:
+        if not p.exists():
+            raise ToolError(f"Not found: {pretty(p)}")
+        if not p.is_dir():
+            raise ToolError(f"{pretty(p)} is a file, not a folder.")
+        try:
+            entries = sorted(p.iterdir(), key=lambda e: (not e.is_dir(), e.name.lower()))
+        except PermissionError:
+            raise ToolError(f"Permission denied listing {pretty(p)}.")
+        lines: list[str] = []
+        for e in entries:
+            if not show_hidden and e.name.startswith("."):
+                continue
+            try:
+                if e.is_dir():
+                    lines.append(f"[dir]  {e.name}/")
+                else:
+                    lines.append(f"[file] {e.name}  ({_size(e.stat().st_size)})")
+            except OSError:
+                lines.append(f"[?]    {e.name}")
+            if len(lines) >= MAX_LIST_ENTRIES:
+                lines.append("... (list truncated)")
+                break
+        if not lines:
+            return f"{pretty(p)} is empty."
+        return f"{pretty(p)}:\n" + "\n".join(lines)
+
+    return Plan("read", f"List folder {pretty(p)}", run, reason=_reason(a),
+                needs_permission=confirm_reads or is_sensitive(p))
+
+
+def _prep_read(a: dict, confirm_reads: bool) -> Plan:
+    p = resolve_path(a.get("path"))
+
+    def run() -> str:
+        text, truncated = _read_text_file(p)
+        if truncated:
+            text += f"\n\n[... truncated after {MAX_READ_BYTES} bytes]"
+        return text if text else "(empty file)"
+
+    sens = is_sensitive(p)
+    return Plan("read", f"Read file {pretty(p)}", run, reason=_reason(a),
+                detail="This looks like a sensitive file (keys / credentials)." if sens else "",
+                needs_permission=confirm_reads or sens, dangerous=sens)
+
+
+def _prep_write(a: dict, _confirm_reads: bool) -> Plan:
+    p = resolve_path(a.get("path"))
+    content = _str_arg(a, "content", allow_empty=True)
+    if p.is_dir():
+        raise ToolError(f"{pretty(p)} is a folder.")
+    exists = p.exists()
+    old_text = None
+    old_digest = None
+    if exists:
+        old_text, trunc = _read_text_file(p, limit=5_000_000)
+        if trunc:
+            raise ToolError(f"{pretty(p)} is too large to overwrite safely.")
+        old_digest = _digest(old_text)
+    missing: list[Path] = []
+    for parent in p.parents:
+        if parent.exists():
+            break
+        missing.append(parent)
+
+    def run() -> str:
+        if exists:
+            current, _ = _read_text_file(p, limit=5_000_000)
+            if _digest(current) != old_digest:
+                raise ToolError(f"{pretty(p)} changed after the preview. Please read it again and retry.")
+        elif p.exists():
+            raise ToolError(f"{pretty(p)} was created after the preview. Please check it and retry.")
+        try:
+            _atomic_write(p, content, like=p if exists else None)
+        except PermissionError:
+            raise ToolError(f"Permission denied writing {pretty(p)}.")
+        except OSError as exc:
+            raise ToolError(f"Could not write {pretty(p)}: {exc}")
+        return f"{'Overwrote' if exists else 'Created'} {pretty(p)} ({len(content.encode('utf-8'))} bytes)."
+
+    notes = []
+    if missing:
+        notes.append("Will also create folder(s): " + ", ".join(pretty(m) for m in reversed(missing)))
+    if exists:
+        diff = _unified_diff(old_text or "", content, pretty(p))
+        if not diff:
+            notes.append("The new content is identical to the current file (no changes).")
+        return Plan("edit", f"Overwrite existing file {pretty(p)}", run, reason=_reason(a),
+                    detail="\n".join(notes), diff=diff)
+    notes.append(f"New file, {len(content.splitlines())} lines, {len(content.encode('utf-8'))} bytes.")
+    notes.append("")
+    notes.append(_preview(content))
+    return Plan("create", f"Create file {pretty(p)}", run, reason=_reason(a), detail="\n".join(notes))
+
+
+def _prep_edit(a: dict, _confirm_reads: bool) -> Plan:
+    p = resolve_path(a.get("path"))
+    old = _str_arg(a, "old_str")
+    new = _str_arg(a, "new_str", allow_empty=True)
+    replace_all = bool(a.get("replace_all", False))
+    text, trunc = _read_text_file(p, limit=5_000_000)
+    if trunc:
+        raise ToolError(f"{pretty(p)} is too large to edit safely.")
+    count = text.count(old)
+    if count == 0:
+        raise ToolError("old_str was not found in the file. Read the file again and copy the text exactly.")
+    if count > 1 and not replace_all:
+        raise ToolError(f"old_str appears {count} times. Add more surrounding context or set replace_all=true.")
+    new_text = text.replace(old, new) if replace_all else text.replace(old, new, 1)
+    before = _digest(text)
+
+    def run() -> str:
+        current, _ = _read_text_file(p, limit=5_000_000)
+        if _digest(current) != before:
+            raise ToolError(f"{pretty(p)} changed after the preview. Please read it again and retry.")
+        try:
+            _atomic_write(p, new_text, like=p)
+        except PermissionError:
+            raise ToolError(f"Permission denied writing {pretty(p)}.")
+        except OSError as exc:
+            raise ToolError(f"Could not write {pretty(p)}: {exc}")
+        return f"Edited {pretty(p)} ({count if replace_all else 1} replacement(s))."
+
+    return Plan("edit", f"Edit file {pretty(p)}", run, reason=_reason(a),
+                diff=_unified_diff(text, new_text, pretty(p)))
+
+
+def _prep_mkdir(a: dict, _confirm_reads: bool) -> Plan:
+    p = resolve_path(a.get("path"))
+    if p.exists():
+        raise ToolError(f"{pretty(p)} already exists.")
+    missing = [x for x in reversed(p.parents) if not x.exists()] + [p]
+
+    def run() -> str:
+        try:
+            p.mkdir(parents=True, exist_ok=False)
+        except PermissionError:
+            raise ToolError(f"Permission denied creating {pretty(p)}.")
+        except OSError as exc:
+            raise ToolError(f"Could not create {pretty(p)}: {exc}")
+        return f"Created folder {pretty(p)}."
+
+    return Plan("mkdir", f"Create folder {pretty(p)}", run, reason=_reason(a),
+                detail="Folders to create:\n" + "\n".join("  " + pretty(m) for m in missing))
+
+
+def _prep_move(a: dict, _confirm_reads: bool) -> Plan:
+    src = resolve_path(a.get("source"))
+    dst = resolve_path(a.get("destination"))
+    if not os.path.lexists(src):
+        raise ToolError(f"Source not found: {pretty(src)}")
+    if dst.is_dir() and not os.path.islink(dst):
+        dst = dst / src.name  # moving into an existing folder
+    if os.path.lexists(dst):
+        raise ToolError(f"Destination already exists: {pretty(dst)}. Choose another name.")
+    if not dst.parent.is_dir():
+        raise ToolError(f"Destination folder does not exist: {pretty(dst.parent)}. Create it first.")
+    if src.is_dir() and (dst == src or src in dst.parents):
+        raise ToolError("Cannot move a folder into itself.")
+    rename = src.parent == dst.parent
+
+    def run() -> str:
+        if os.path.lexists(dst):
+            raise ToolError(f"Destination already exists: {pretty(dst)}.")
+        try:
+            shutil.move(str(src), str(dst))
+        except PermissionError:
+            raise ToolError("Permission denied.")
+        except OSError as exc:
+            raise ToolError(f"Move failed: {exc}")
+        return f"{'Renamed' if rename else 'Moved'} {pretty(src)} -> {pretty(dst)}."
+
+    verb = "Rename" if rename else "Move"
+    return Plan("move", f"{verb} {pretty(src)}  ->  {pretty(dst)}", run, reason=_reason(a),
+                detail=f"From: {pretty(src)}\nTo:   {pretty(dst)}")
+
+
+def _trash(p: Path) -> None:
+    """Move to the Trash / Recycle Bin. Never deletes permanently."""
+    if IS_WIN:
+        try:
+            from send2trash import send2trash
+        except ImportError:
+            raise ToolError("Cannot use the Recycle Bin: 'send2trash' is not installed. Nothing was deleted.")
+        try:
+            send2trash(str(p))
+        except Exception as exc:  # noqa: BLE001
+            raise ToolError(f"Could not move to the Recycle Bin: {exc}. Nothing was deleted.")
+        return
+    if not shutil.which("gio"):
+        raise ToolError("Cannot move to Trash: the 'gio' tool is not installed. Nothing was deleted.")
+    try:
+        res = subprocess.run(["gio", "trash", "--", str(p)], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        raise ToolError("Moving to Trash timed out. Nothing was deleted.")
+    if res.returncode != 0:
+        msg = (res.stderr or res.stdout).strip() or "unknown error"
+        raise ToolError(f"Could not move to Trash: {msg}. Nothing was deleted.")
+
+
+def _prep_delete(a: dict, _confirm_reads: bool) -> Plan:
+    p = resolve_path(a.get("path"))
+    if not os.path.lexists(p):
+        raise ToolError(f"Not found: {pretty(p)}")
+    home = Path.home()
+    if p == home or p in home.parents or p.parent == p or _is_system_path(p):
+        raise ToolError("Refusing to delete your home folder or a system root folder.")
+    is_dir = p.is_dir() and not os.path.islink(p)
+    detail = [f"Target: {pretty(p)}  ({'folder' if is_dir else 'file'})",
+              f"It will be moved to the {TRASH_NAME} (recoverable)."]
+    if is_dir:
+        n_files = n_dirs = 0
+        for _root, dirs, files in os.walk(p):
+            n_dirs += len(dirs)
+            n_files += len(files)
+            if n_files + n_dirs > 5000:
+                break
+        detail.append(f"Contains at least {n_files} file(s) and {n_dirs} sub-folder(s).")
+        shown = sorted(os.listdir(p))[:15]
+        if shown:
+            detail.append("Contents:\n" + "\n".join("  " + s for s in shown))
+
+    def run() -> str:
+        _trash(p)
+        return f"Moved {pretty(p)} to the {TRASH_NAME}."
+
+    return Plan("delete", f"DELETE {pretty(p)}", run, reason=_reason(a), detail="\n".join(detail),
+                dangerous=True, approve_label=f"Move to {TRASH_NAME}",
+                confirm_text="Yes, I want to delete this.")
+
+
+def _prep_command(a: dict, _confirm_reads: bool) -> Plan:
+    cmd = _str_arg(a, "command")
+    cwd = resolve_path(a.get("working_directory") or "~")
+    if not cwd.is_dir():
+        raise ToolError(f"Working directory does not exist: {pretty(cwd)}")
+
+    def run() -> str:
+        try:
+            res = subprocess.run(
+                _shell_argv(cmd), cwd=str(cwd), capture_output=True, text=True,
+                timeout=CMD_TIMEOUT, stdin=subprocess.DEVNULL, errors="replace", **_SUBPROC_KW,
+            )
+        except subprocess.TimeoutExpired as exc:
+            out = (exc.stdout or b"")
+            out = out.decode(errors="replace") if isinstance(out, bytes) else out
+            return f"Command timed out after {CMD_TIMEOUT}s and was stopped.\n{out[-2000:]}"
+        out = ""
+        if res.stdout:
+            out += res.stdout
+        if res.stderr:
+            out += ("\n" if out else "") + "[stderr]\n" + res.stderr
+        if len(out) > MAX_OUTPUT_CHARS:
+            out = out[:MAX_OUTPUT_CHARS] + "\n[... output truncated]"
+        return f"exit code {res.returncode}\n{out}".rstrip()
+
+    return Plan("command", "Run a terminal command", run, reason=_reason(a),
+                detail=f"$ {cmd}\n\n(working directory: {pretty(cwd)})\n\n"
+                       "A command can do anything your user account can do. Read it carefully.",
+                dangerous=True, approve_label="Run command")
+
+
+_PREPARERS = {
+    "list_directory": _prep_list,
+    "read_file": _prep_read,
+    "write_file": _prep_write,
+    "edit_file": _prep_edit,
+    "make_directory": _prep_mkdir,
+    "move_path": _prep_move,
+    "delete_path": _prep_delete,
+    "run_command": _prep_command,
+}
+
+
+def prepare(name: str, args: dict, confirm_reads: bool = False) -> Plan:
+    """Validate a tool call and build its plan. Raises ToolError for invalid calls."""
+    fn = _PREPARERS.get(name)
+    if fn is None:
+        raise ToolError(f"Unknown tool: {name}")
+    if not isinstance(args, dict):
+        raise ToolError("Tool arguments must be an object.")
+    return fn(args, confirm_reads)
+
+
+# --------------------------------------------------------------------------- schemas
+_REASON = {
+    "type": "string",
+    "description": "One short plain-language sentence telling the user why you want to do this.",
+}
+
+
+def _schema(name: str, desc: str, props: dict, required: list[str], reason: bool = True) -> dict:
+    props = dict(props)
+    if reason:
+        props["reason"] = _REASON
+    return {"name": name, "description": desc,
+            "input_schema": {"type": "object", "properties": props, "required": required}}
+
+
+TOOL_SCHEMAS = [
+    _schema("list_directory", "List the files and folders inside a directory on the user's computer.",
+            {"path": {"type": "string", "description": "Folder path. '~' is the home folder."},
+             "show_hidden": {"type": "boolean", "description": "Include dotfiles (default false)."}},
+            ["path"]),
+    _schema("read_file", "Read a text file. Large files are truncated.",
+            {"path": {"type": "string", "description": "File path (absolute, ~/..., or relative to home)."}},
+            ["path"]),
+    _schema("write_file",
+            "Create a new file, or completely overwrite an existing one, with the given content. "
+            "Parent folders are created automatically. The user must approve every write. "
+            "For small changes to an existing file prefer edit_file.",
+            {"path": {"type": "string"},
+             "content": {"type": "string", "description": "The complete new file content."}},
+            ["path", "content"]),
+    _schema("edit_file",
+            "Replace exact text in an existing file. old_str must match exactly once (unless replace_all). "
+            "The user sees a diff and must approve. Read the file first.",
+            {"path": {"type": "string"},
+             "old_str": {"type": "string", "description": "Exact existing text to replace."},
+             "new_str": {"type": "string", "description": "Replacement text (may be empty to delete)."},
+             "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)."}},
+            ["path", "old_str", "new_str"]),
+    _schema("make_directory", "Create a folder (and any missing parent folders).",
+            {"path": {"type": "string"}}, ["path"]),
+    _schema("move_path",
+            "Move or rename a file or folder. If destination is an existing folder, the item is moved into it. "
+            "Fails if the destination already exists.",
+            {"source": {"type": "string"}, "destination": {"type": "string"}},
+            ["source", "destination"]),
+    _schema("delete_path",
+            "Delete a file or folder by moving it to the Trash. The user must explicitly confirm.",
+            {"path": {"type": "string"}}, ["path"]),
+    _schema("run_command",
+            "Run a shell command (" + SHELL_NAME + ") and return its output. Use only when the file tools are not "
+            "enough (e.g. running a script, installing a package, git). The user reviews every command. "
+            "60 second timeout, no interactive input.",
+            {"command": {"type": "string"},
+             "working_directory": {"type": "string", "description": "Defaults to the home folder."}},
+            ["command"]),
+]
