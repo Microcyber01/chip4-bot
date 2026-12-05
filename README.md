@@ -1,5 +1,8 @@
 # Chip4
 
+<img width="473" height="371" alt="image" src="https://github.com/user-attachments/assets/087d1cca-de19-4587-9f5f-36736aa031c1" /> <img width="473" height="344" alt="Screenshot From 2026-12-02 21-10-56" src="https://github.com/user-attachments/assets/2bbc6f6f-7153-4779-a7de-2726cbb81919" />
+
+
 > Windows user? See **README-WINDOWS.md** (`install.bat`). The rest of this file describes Ubuntu.
 
 A small, black, LED-faced robot that lives on your Ubuntu desktop and talks to you through
